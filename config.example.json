@@ -5,6 +5,11 @@
             "args": [],
             "kwargs": {
                 "elk_url": "http://1.2.3.4:9200/"
+            },
+            "origin": {
+                "sourceType": "elk",
+                "sourceId": "elk:cesnet-dns",
+                "class": "unlabeled"
             }
         },
         {
@@ -14,6 +19,17 @@
                 "misp_url": "https://example.com/",
                 "misp_key": "password",
                 "misp_feed_eventids": []
+            },
+            "origin": {
+                "sourceType": "misp",
+                "sourceId": "misp:example",
+                "sourceUrl": "https://example.com/",
+                "class": "malicious",
+                "feeds": {
+                    "1": {"name": "phishtank", "threatType": "phishing"},
+                    "3": {"name": "openphish", "threatType": "phishing"},
+                    "6": {"name": "cybercrime-tracker", "threatType": "botnet_cnc"}
+                }
             }
         }
     ],
