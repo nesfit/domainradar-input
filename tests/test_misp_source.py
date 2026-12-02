@@ -283,3 +283,43 @@ def test_wrapped_misp_error_without_status_keeps_watermark(monkeypatch):
     with pytest.raises(RuntimeError, match=r"^MISP attribute search failed$"):
         list(source.collect_with_origin())
     assert source.last_timestamp == start
+
+
+@pytest.mark.parametrize("wrapped, org_key", [(False, "Orgc"), (True, "Org")])
+def test_nested_event_with_attribute_event_id_selects_configured_feed(
+    monkeypatch, wrapped, org_key,
+):
+    attribute = {
+        **ATTRIBUTE,
+        "event_id": "51",
+        "Event": {"info": "Sample event", org_key: {"name": "Fixture org"}},
+    }
+    payload = {"Attribute": [attribute]}
+    if wrapped:
+        payload = {"response": payload}
+    source = build_source(monkeypatch, [], origin={
+        "sourceId": "misp:fixture",
+        "class": "unlabeled",
+        "feeds": {"51": {"name": "configured-feed", "class": "malicious"}},
+    })
+    source.misp.search = lambda **_: payload
+
+    (_domain, origin), = list(source.collect_with_origin())
+    assert origin["sourceId"] == "misp:fixture/configured-feed"
+    assert origin["declaredClass"] == "malicious"
+    assert origin["context"]["eventId"] == "51"
+    assert origin["context"]["eventInfo"] == "Sample event"
+    assert origin["context"]["eventOrg"] == "Fixture org"
+    assert "id" not in attribute["Event"]
+
+
+def test_sibling_event_id_still_takes_precedence_over_attribute_fallback(monkeypatch):
+    attribute = {**ATTRIBUTE, "event_id": "51", "Event": {"id": "91"}}
+    event = {**EVENT, "id": "83"}
+    source = build_source(monkeypatch, [[{"Attribute": attribute, "Event": event}]],
+                          origin={"sourceId": "misp:fixture", "feeds": {"83": "sibling-feed"}})
+
+    (_domain, origin), = list(source.collect_with_origin())
+    assert origin["sourceId"] == "misp:fixture/sibling-feed"
+    assert origin["context"]["eventId"] == "83"
+    assert origin["context"]["eventInfo"] == EVENT["info"]

@@ -162,6 +162,14 @@ class MISPSource(BaseSource):
         return self._identity_cache
 
     def _build_origin(self, attribute: dict, event: object, origin_url: str | None) -> dict:
+        # Some restSearch responses put all event context inside the attribute.
+        # Keep a sibling Event authoritative when both layouts are present.
+        if not isinstance(event, dict) or not event:
+            nested_event = attribute.get("Event")
+            event = nested_event if isinstance(nested_event, dict) else {}
+        event_id = attribute.get("event_id")
+        if not event.get("id") and type(event_id) in (str, int) and event_id:
+            event = {**event, "id": event_id}
         identity = self._identity()
         feed = identity["feed"] or event_feed(event, identity["feedNames"])
         declaration = identity["declarations"].get(feed, {})
