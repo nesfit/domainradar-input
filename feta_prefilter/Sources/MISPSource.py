@@ -96,10 +96,12 @@ class MISPSource(BaseSource):
                 if len(batch) < PAGE_SIZE:
                     break
             else:
-                logger.warning(
-                    "MISP returned %d full pages of attributes; the rest of the window is"
-                    " left for the next one",
-                    MAX_PAGES,
+                # Completeness is unknown after a full final page. The error
+                # path retains the original watermark and backs off instead of
+                # silently discarding the remainder of this window.
+                raise RuntimeError(
+                    f"MISP window reached the {MAX_PAGES}-page limit; "
+                    "watermark retained for retry"
                 )
         except Exception:
             # keep the window open so the next attempt covers what this one missed

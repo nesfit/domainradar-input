@@ -14,7 +14,8 @@ ORIGIN_BATCH_ROWS = 1000
 
 # The Connect source connector re-emits a row when updated_at moves. A domain that is
 # seen in every collect window would otherwise rewrite its Mongo document every few
-# seconds, so updated_at advances at most once per interval.
+# seconds, so unchanged origins only advance once per interval. Any change to
+# effective provenance is published immediately.
 ORIGIN_BUMP_INTERVAL = "1 hour"
 
 ORIGIN_ERROR_LOG_INTERVAL_S = 300
@@ -38,7 +39,24 @@ _ORIGIN_INSERT = """
             declared_threat_type = EXCLUDED.declared_threat_type,
             context = COALESCE(EXCLUDED.context, domain_origin.context),
             updated_at = CASE
-                WHEN domain_origin.last_seen < NOW() - INTERVAL '{bump_interval}'
+                WHEN domain_origin.updated_at <= NOW() - INTERVAL '{bump_interval}'
+                    OR (
+                        domain_origin.sent_to_pipeline,
+                        domain_origin.source_type,
+                        domain_origin.source_url,
+                        domain_origin.origin_url,
+                        domain_origin.declared_class,
+                        domain_origin.declared_threat_type,
+                        domain_origin.context
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.sent_to_pipeline,
+                        EXCLUDED.source_type,
+                        COALESCE(EXCLUDED.source_url, domain_origin.source_url),
+                        COALESCE(EXCLUDED.origin_url, domain_origin.origin_url),
+                        EXCLUDED.declared_class,
+                        EXCLUDED.declared_threat_type,
+                        COALESCE(EXCLUDED.context, domain_origin.context)
+                    )
                     THEN NOW()
                 ELSE domain_origin.updated_at
             END;

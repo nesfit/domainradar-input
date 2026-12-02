@@ -88,3 +88,8 @@ Domain names are canonicalized before they reach the filters and the outputs (lo
 no scheme/userinfo/port/path, no trailing dot, IDNA -> punycode) - the same rules the
 dataset tool joins on (`thordata.domain_keys.canonical_domain`), so the registry keys match
 the collector documents.
+
+MISP polling only advances the cursor after a complete response window. A full
+final page at the bounded page limit is reported as an error; the cursor is
+retained and the source backs off. Repeated cap errors require resolving the
+backlog explicitly, not guessing that the unreturned records were delivered.

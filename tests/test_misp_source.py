@@ -216,3 +216,19 @@ def test_both_response_shapes_are_understood(monkeypatch):
     assert domain == "evil.example"
     assert origin is not None
     assert origin["externalId"] == "attr-uuid"
+
+
+def test_full_page_cap_keeps_window_open_and_backs_off(monkeypatch):
+    pages = [[{"Attribute": {**ATTRIBUTE, "uuid": f"a{i}"}, "Event": EVENT}
+              for i in range(2)]]
+    source = build_source(monkeypatch, pages)
+    monkeypatch.setattr(misp_module, "MAX_PAGES", 1)
+    window_start = source.last_timestamp
+
+    with pytest.raises(RuntimeError, match="watermark retained"):
+        list(source.collect_with_origin())
+
+    assert source.last_timestamp == window_start
+    assert len(source.misp.calls) == 1
+    assert list(source.collect_with_origin()) == []
+    assert len(source.misp.calls) == 1

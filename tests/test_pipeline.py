@@ -173,3 +173,29 @@ def test_declaration_and_context_travel_in_their_own_columns():
     assert params[7] == "phishing"
     assert params[8].adapted == {"eventId": 1, "tags": ["c2", "ClearFake"]}
     assert params[9] is True
+
+
+def test_persistence_bumps_from_last_published_time_or_effective_metadata_change():
+    output = PostgresOutput("localhost", 5432, "loader", "unused", "domainradar")
+    entries = [{
+        "domain": "example.invalid",
+        "f_results": {},
+        "origins": [{"sourceId": "file:test", "sourceType": "file",
+                     "declaredClass": "benign", "context": {"tags": ["test"]}}],
+    }]
+    ((query, params),) = output.build_origin_queries(entries, {"example.invalid": True})
+    sql = " ".join(query.split())
+    assert "WHEN domain_origin.updated_at <= NOW() - INTERVAL '1 hour'" in sql
+    assert "WHEN domain_origin.last_seen" not in sql
+    assert (
+        "OR ( domain_origin.sent_to_pipeline, domain_origin.source_type, "
+        "domain_origin.source_url, domain_origin.origin_url, domain_origin.declared_class, "
+        "domain_origin.declared_threat_type, domain_origin.context ) IS DISTINCT FROM "
+        "( EXCLUDED.sent_to_pipeline, EXCLUDED.source_type, "
+        "COALESCE(EXCLUDED.source_url, domain_origin.source_url), "
+        "COALESCE(EXCLUDED.origin_url, domain_origin.origin_url), EXCLUDED.declared_class, "
+        "EXCLUDED.declared_threat_type, COALESCE(EXCLUDED.context, domain_origin.context) ) "
+        "THEN NOW() ELSE domain_origin.updated_at"
+    ) in sql
+    assert params[6] == "benign"
+    assert params[9] is True
