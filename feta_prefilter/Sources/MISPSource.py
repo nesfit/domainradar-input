@@ -228,6 +228,14 @@ def _attribute_records(payload: object):
     """
     if isinstance(payload, dict) and len(payload) == 1 and "response" in payload:
         payload = payload["response"]
+    if isinstance(payload, dict) and "errors" in payload:
+        # PyMISP returns JSON 4xx responses as errors instead of raising.
+        # Let the caller's backoff preserve the window rather than treating the
+        # error as a short successful page. Do not copy the response body.
+        errors = payload["errors"]
+        status = errors[0] if isinstance(errors, (list, tuple)) and errors else None
+        detail = f" (HTTP {status})" if type(status) is int and 400 <= status < 600 else ""
+        raise RuntimeError(f"MISP attribute search failed{detail}")
     records = payload if isinstance(payload, list) else [payload]
 
     for record in records:

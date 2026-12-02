@@ -232,3 +232,54 @@ def test_full_page_cap_keeps_window_open_and_backs_off(monkeypatch):
     assert len(source.misp.calls) == 1
     assert list(source.collect_with_origin()) == []
     assert len(source.misp.calls) == 1
+
+
+def test_pymisp_http_error_on_later_page_keeps_watermark_for_successful_retry(monkeypatch, caplog):
+    import logging
+
+    from pymisp import PyMISP
+    from requests import Response
+
+    # Exercise the actual installed PyMISP response decoder without a connection.
+    response = Response()
+    response.status_code = 429
+    response._content = b'{"message":"fixture-private-response-body"}'
+    with caplog.at_level(logging.CRITICAL, logger="pymisp"):
+        error = PyMISP.__new__(PyMISP)._check_json_response(response)
+    assert error == {"errors": (429, {"message": "fixture-private-response-body"})}
+
+    page_one = [{"Attribute": {**ATTRIBUTE, "uuid": f"a{i}"}, "Event": EVENT}
+                for i in range(2)]
+    source = build_source(monkeypatch, [page_one])
+    calls = []
+
+    def search(**kwargs):
+        calls.append((kwargs["page"], kwargs["timestamp"]))
+        if kwargs["page"] == 1:
+            return page_one
+        return error if len(calls) == 2 else {"Attribute": []}
+
+    source.misp.search = search
+    start = source.last_timestamp
+    with pytest.raises(RuntimeError, match=r"MISP attribute search failed \(HTTP 429\)") as caught:
+        list(source.collect_with_origin())
+    assert "fixture-private-response-body" not in str(caught.value)
+    assert source.last_timestamp == start
+    assert source._next_poll > misp_module.time.monotonic()
+    assert list(source.collect_with_origin()) == []  # Backoff suppresses an immediate retry.
+    assert calls == [(1, start), (2, start)]
+
+    source._next_poll = 0  # Simulate the end of the backoff.
+    records = list(source.collect_with_origin())
+    assert [origin["externalId"] for _, origin in records] == ["a0", "a1"]
+    assert calls == [(1, start), (2, start), (1, start), (2, start)]
+    assert source.last_timestamp > start  # A genuinely empty final page succeeds.
+
+
+def test_wrapped_misp_error_without_status_keeps_watermark(monkeypatch):
+    source = build_source(monkeypatch, [])
+    source.misp.search = lambda **_: {"response": {"errors": "fixture-private-response-body"}}
+    start = source.last_timestamp
+    with pytest.raises(RuntimeError, match=r"^MISP attribute search failed$"):
+        list(source.collect_with_origin())
+    assert source.last_timestamp == start
