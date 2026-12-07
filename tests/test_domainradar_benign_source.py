@@ -107,6 +107,8 @@ def test_bounded_query_uses_readonly_and_composite_cursor(monkeypatch):
     query, params = cursor.execute.call_args.args
     assert "(i.last_seen, i.domain) >" in query
     assert "i.last_seen < %s" in query
+    assert "domain_name >= s.domain AND domain_name <= s.domain" in query
+    assert "ON d.domain_name = s.domain" in query
     assert params == (START, NOW, START, "a.test", 129)
     assert result == Page(0, [], Window(NOW))
 

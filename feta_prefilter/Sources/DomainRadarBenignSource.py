@@ -37,6 +37,8 @@ SELECT EXISTS (
    AND i.indoption[0] = i.indoption[1]
 )
 """
+# An equality on the LATERAL parameter alone picked the production trigram GiST
+# index. A point range uses B-tree ordering; the join still checks exact equality.
 _PAGE = """
 WITH sightings AS MATERIALIZED (
  SELECT i.domain, i.last_seen
@@ -48,9 +50,12 @@ WITH sightings AS MATERIALIZED (
 SELECT s.domain, s.last_seen, d.id, d.aggregate_probability, d.last_update
 FROM sightings s
 LEFT JOIN LATERAL (
- SELECT id, aggregate_probability, last_update
- FROM public.domain WHERE domain_name = s.domain LIMIT 1
-) d ON true
+ SELECT id, domain_name, aggregate_probability, last_update
+ FROM public.domain
+ WHERE domain_name >= s.domain AND domain_name <= s.domain
+ ORDER BY domain_name
+ LIMIT 1
+) d ON d.domain_name = s.domain
 ORDER BY s.last_seen, s.domain
 """
 
