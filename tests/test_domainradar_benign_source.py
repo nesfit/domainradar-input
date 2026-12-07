@@ -255,3 +255,15 @@ def test_hundred_domain_cap_replays_and_keeps_tail_after_restart(monkeypatch, tm
     assert [name for name, _ in tail] == [f"{i:03}.test" for i in range(100, 112)]
     resumed.acknowledge(True)
     assert load_window(path) == Window(NOW)
+
+
+def test_tuned_sampler_caps_and_keeps_cursor_on_last_emitted(monkeypatch):
+    s = DomainRadarBenignSource(batch_size=250, page_size=2048, poll_interval_s=60)
+    monkeypatch.setattr(s, "_read_rows", lambda _: [row(f"d{i:04d}.test", domain_id=i) for i in range(2049)])
+    page = s.sample(Window(START, NOW))
+    assert page.scanned == len(page.candidates) == 250
+    assert page.next_window == Window(START, NOW, (START, "d0249.test"))
+    with pytest.raises(ValueError):
+        DomainRadarBenignSource(batch_size=251, page_size=2048)
+    with pytest.raises(ValueError):
+        DomainRadarBenignSource(batch_size=250, page_size=2049)
