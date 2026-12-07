@@ -167,8 +167,8 @@ class DomainRadarBenignSource(BaseSource):
             )
         if not 0 < max_probability <= 1:
             raise ValueError("max_probability must be in (0, 1]")
-        if not 1 <= batch_size <= min(page_size, 250) or not 1 <= page_size <= 2048:
-            raise ValueError("batch_size must be 1..250 and at most page_size (1..2048)")
+        if not 1 <= batch_size <= min(page_size, 250) or not 1 <= page_size <= 3072:
+            raise ValueError("batch_size must be 1..250 and at most page_size (1..3072)")
         if not 0 <= initial_lookback_minutes <= 10080 or not 1 <= window_minutes <= 60:
             raise ValueError(
                 "Initial lookback must be 0..10080 min; window must be 1..60 min"

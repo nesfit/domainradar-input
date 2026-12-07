@@ -266,4 +266,17 @@ def test_tuned_sampler_caps_and_keeps_cursor_on_last_emitted(monkeypatch):
     with pytest.raises(ValueError):
         DomainRadarBenignSource(batch_size=251, page_size=2048)
     with pytest.raises(ValueError):
-        DomainRadarBenignSource(batch_size=250, page_size=2049)
+        DomainRadarBenignSource(batch_size=250, page_size=3073)
+
+
+def test_larger_read_page_preserves_the_unread_probe_row(monkeypatch):
+    s = DomainRadarBenignSource(batch_size=100, page_size=3072)
+    rows = [
+        row(f"d{i:04d}.test", 0.1 if i == 2500 else None)
+        for i in range(3073)
+    ]
+    monkeypatch.setattr(s, "_read_rows", lambda _: rows)
+    page = s.sample(Window(START, NOW))
+    assert page.scanned == 3072
+    assert [name for name, _ in page.candidates] == ["d2500.test"]
+    assert page.next_window == Window(START, NOW, (START, "d3071.test"))
