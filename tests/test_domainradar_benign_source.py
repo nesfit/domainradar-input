@@ -214,3 +214,44 @@ def test_dr_failure_does_not_break_other_sources_or_leak_details(monkeypatch, ca
         "RuntimeError" in caplog.text
         and "private connection details" not in caplog.text
     )
+
+
+def test_hundred_domain_cap_replays_and_keeps_tail_after_restart(monkeypatch, tmp_path):
+    module = importlib.import_module("feta_prefilter.Sources.DomainRadarBenignSource")
+    monkeypatch.setattr(module, "_utcnow", lambda: NOW)
+    path = tmp_path / "state.json"
+    save_window(path, Window(START))
+    # One timestamp across the whole page exercises the stable tie-breaker.
+    rows = [
+        row(f"{i:03}.test", 0.1 if i < 112 else -1, domain_id=i + 1) for i in range(150)
+    ]
+
+    def start():
+        s = DomainRadarBenignSource(
+            dry_run=False,
+            state_path=str(path),
+            batch_size=100,
+            page_size=150,
+            poll_interval_s=60,
+        )
+        s._read_rows = lambda window: [
+            item
+            for item in rows
+            if window.cursor is None or (item[1], item[0]) > window.cursor
+        ]
+        return s
+
+    failed = start()
+    first = list(failed.collect_with_origin())
+    assert len(first) == 100
+    failed.acknowledge(False)
+    assert load_window(path) == Window(START)
+    retry = start()
+    assert list(retry.collect_with_origin()) == first
+    retry.acknowledge(True)
+    assert load_window(path).cursor == (START, "099.test")
+    resumed = start()
+    tail = list(resumed.collect_with_origin())
+    assert [name for name, _ in tail] == [f"{i:03}.test" for i in range(100, 112)]
+    resumed.acknowledge(True)
+    assert load_window(path) == Window(NOW)
