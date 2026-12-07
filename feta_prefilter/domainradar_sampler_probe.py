@@ -13,9 +13,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dsn-env", default=DEFAULT_DSN_ENV)
     parser.add_argument("--max-probability", type=float, default=0.2)
-    parser.add_argument("--lookback-hours", type=int, default=24)
+    parser.add_argument("--window-minutes", type=int, default=15)
     parser.add_argument("--batch-size", type=int, default=10)
-    parser.add_argument("--probe-limit", type=int, default=512)
+    parser.add_argument("--page-size", type=int, default=128)
     try:
         result = DomainRadarBenignSource(**vars(parser.parse_args())).sample()
     except Exception as exc:
@@ -35,7 +35,8 @@ def main() -> int:
             {
                 "status": "ok",
                 "dry_run": True,
-                "probes": result.probes,
+                "scanned": result.scanned,
+                "page_remaining": result.next_window.end is not None,
                 "candidates": len(result.candidates),
             }
         )

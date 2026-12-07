@@ -1,15 +1,21 @@
+import importlib
 import logging
-from datetime import datetime, timezone
-from unittest.mock import MagicMock
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from feta_prefilter.Sources import source_classes
 from feta_prefilter.Sources.DomainRadarBenignSource import (
     DomainRadarBenignSource,
-    Sample,
+    Page,
+    RequiredIndexMissing,
+    Window,
+    load_window,
+    save_window,
 )
-from feta_prefilter.main import collect_origins
+from feta_prefilter.main import collect_origins, deliver_and_checkpoint
+from feta_prefilter.Outputs.PostgresOutput import PostgresOutput
 from feta_prefilter.origins import normalize_origin
 
 
@@ -35,71 +41,156 @@ def test_dsn_disallows_secrets_and_implicit_fallback(monkeypatch, extra):
     assert "secret" not in str(err.value)
 
 
-def test_sampling_bounded_readonly_and_preserves_provenance(monkeypatch):
+NOW = datetime(2026, 12, 7, 9, tzinfo=timezone.utc)
+START = NOW - timedelta(minutes=15)
+OLD_SCORE = NOW - timedelta(days=70)
+
+
+def row(name, score=0.1, sighting=START, domain_id=10):
+    return name, sighting, domain_id, score, OLD_SCORE
+
+
+def test_preserves_old_scores_and_pages_tied_sightings(monkeypatch):
+    s = DomainRadarBenignSource(page_size=2, batch_size=1)
+    first = Window(START, NOW)
+    monkeypatch.setattr(
+        s,
+        "_read_rows",
+        lambda _: [
+            row("a.test", -1),
+            row("b.test"),
+            row("c.test", 0, domain_id=11),
+        ],
+    )
+    page = s.sample(first)
+    assert page.scanned == 2
+    assert page.next_window == Window(START, NOW, (START, "b.test"))
+    name, origin = page.candidates[0]
+    assert name == "b.test"
+    assert normalize_origin(origin)["sourceType"] == "domainradar"
+    assert origin["declaredClass"] == "benign"
+    assert origin["context"]["analysisTime"] == OLD_SCORE.isoformat()
+    assert origin["context"]["sourceLastSeen"] == START.isoformat()
+
+
+def test_preserves_tail_when_cap_hit_and_skips_missing_or_high_scores(monkeypatch):
+    s = DomainRadarBenignSource(page_size=5, batch_size=1)
+    monkeypatch.setattr(
+        s,
+        "_read_rows",
+        lambda _: [
+            row("a.test", None),
+            row("b.test", 0.2),
+            row("c.test", float("nan")),
+            row("d.test", 0),
+            row("e.test", 0.1),
+        ],
+    )
+    page = s.sample(Window(START, NOW))
+    assert page.next_window == Window(START, NOW, (START, "d.test"))
+    assert [name for name, _ in page.candidates] == ["d.test"]
+
+
+def test_bounded_query_uses_readonly_and_composite_cursor(monkeypatch):
     monkeypatch.setenv("THOR_DOMAINRADAR_DSN", "host=db dbname=dr user=reader")
     db = MagicMock()
     cursor = db.cursor.return_value.__enter__.return_value
-    cursor.fetchone.return_value = (1, 1_000_000_000)
-    analysed = datetime(2026, 12, 6, 22, tzinfo=timezone.utc)
-    seen = datetime(2026, 12, 7, 9, tzinfo=timezone.utc)
-    cursor.fetchall.return_value = [
-        (210, "Example.TEST.", 0.1, analysed, seen),
-        (211, "example.test", 0, analysed, seen),
-    ]
+    cursor.fetchone.return_value = (True,)
+    cursor.fetchall.return_value = []
     monkeypatch.setattr("psycopg2.connect", lambda **_: db)
-    source = DomainRadarBenignSource(probe_limit=32)
-    result = source.sample()
+    s = DomainRadarBenignSource()
+    result = s.sample(Window(START, NOW, (START, "a.test")))
     db.set_session.assert_called_once_with(
         readonly=True, isolation_level="REPEATABLE READ"
     )
     db.close.assert_called_once()
-    query, (ids, cutoff, hours) = cursor.execute.call_args.args
-    assert len(set(ids)) == result.probes == 32
-    assert cutoff == 0.2 and hours == 24
-    assert "i.last_seen BETWEEN" in query
-    assert "aggregate_probability >= 0" in query
-    assert "aggregate_probability < %s" in query
-    assert len(result.candidates) == 1
-    domain, raw_origin = result.candidates[0]
-    assert domain == "example.test"
-    assert raw_origin["context"]["sourceLastSeen"] == seen.isoformat()
-    assert raw_origin["context"]["analysisTime"] == analysed.isoformat()
-    assert normalize_origin(raw_origin)["sourceType"] == "domainradar"
-    assert normalize_origin(raw_origin)["declaredClass"] == "benign"
+    query, params = cursor.execute.call_args.args
+    assert "(i.last_seen, i.domain) >" in query
+    assert "i.last_seen < %s" in query
+    assert params == (START, NOW, START, "a.test", 129)
+    assert result == Page(0, [], Window(NOW))
 
 
-def test_empty_source_skips_probe_query(monkeypatch):
+def test_missing_index_stops_before_touching_candidate_rows(monkeypatch):
     monkeypatch.setenv("THOR_DOMAINRADAR_DSN", "host=db dbname=dr user=reader")
     db = MagicMock()
     cursor = db.cursor.return_value.__enter__.return_value
-    cursor.fetchone.return_value = (None, None)
+    cursor.fetchone.return_value = (False,)
     monkeypatch.setattr("psycopg2.connect", lambda **_: db)
-    assert DomainRadarBenignSource().sample() == Sample(0, [])
+    with pytest.raises(RequiredIndexMissing):
+        DomainRadarBenignSource().sample()
     assert cursor.execute.call_count == 1
 
 
-def test_only_active_source_emits_and_respects_cadence(monkeypatch):
+def test_no_backfill_on_first_active_tick_and_no_checkpoint_in_dry_mode(
+    monkeypatch, tmp_path
+):
+    module = importlib.import_module("feta_prefilter.Sources.DomainRadarBenignSource")
+    monkeypatch.setattr(module, "_utcnow", lambda: NOW)
+    path = tmp_path / "state.json"
     assert source_classes["DomainRadarBenignSource"] is DomainRadarBenignSource
-    result = Sample(
-        2,
-        [
-            (
-                "example.test",
-                {
-                    "sourceType": "domainradar",
-                    "sourceId": "domainradar:cesnet",
-                    "externalId": "2",
-                },
-            )
-        ],
-    )
-    dry = DomainRadarBenignSource()
-    run = DomainRadarBenignSource(dry_run=False)
-    monkeypatch.setattr(dry, "sample", lambda: result)
-    monkeypatch.setattr(run, "sample", lambda: result)
+    dry = DomainRadarBenignSource(state_path=str(path))
+    dry.sample = Mock(return_value=Page(0, [], Window(NOW)))
     assert list(dry.collect_with_origin()) == []
-    assert list(run.collect_with_origin()) == result.candidates
-    assert list(run.collect_with_origin()) == []
+    dry.sample.assert_called_once_with()
+    assert not path.exists()
+    active = DomainRadarBenignSource(dry_run=False, state_path=str(path))
+    active.sample = Mock()
+    assert list(active.collect_with_origin()) == []
+    active.sample.assert_not_called()
+    assert load_window(path) == Window(NOW)
+
+
+def test_failed_receipt_replays_then_success_persists_page_and_empty_window(
+    monkeypatch, tmp_path
+):
+    module = importlib.import_module("feta_prefilter.Sources.DomainRadarBenignSource")
+    monkeypatch.setattr(module, "_utcnow", lambda: NOW)
+    path = tmp_path / "state.json"
+    save_window(path, Window(START))
+    source = DomainRadarBenignSource(dry_run=False, state_path=str(path))
+    partial = Window(START, NOW, (START, "a.test"))
+    source.sample = Mock(return_value=Page(1, [("a.test", {})], partial))
+    receipt = PostgresOutput("db", 5432, "writer", "fake", "thor")
+    receipt.output_with_receipt = Mock(return_value=(["a.test"], False))
+    outgoing = [{"domain": "a.test"}]
+    assert list(source.collect_with_origin()) == [("a.test", {})]
+    deliver_and_checkpoint([source], [receipt], outgoing)
+    assert load_window(path) == Window(START)
+    source._next_poll = 0
+    receipt.output_with_receipt.return_value = (["a.test"], True)
+    list(source.collect_with_origin())
+    deliver_and_checkpoint([source], [receipt], outgoing)
+    assert load_window(path) == partial
+    assert path.stat().st_mode & 0o777 == 0o600
+    restarted = DomainRadarBenignSource(dry_run=False, state_path=str(path))
+    restarted.sample = Mock(return_value=Page(0, [], Window(NOW)))
+    list(restarted.collect_with_origin())
+    restarted.sample.assert_called_once_with(partial)
+    deliver_and_checkpoint([restarted], [receipt], [])
+    assert load_window(path) == Window(NOW)
+
+
+def test_non_postgres_output_cannot_advance_state(tmp_path):
+    path = tmp_path / "state.json"
+    source = DomainRadarBenignSource(dry_run=False, state_path=str(path))
+    source.pending_page = Page(1, [("a.test", {})], Window(NOW))
+    deliver_and_checkpoint([source], [Mock()], [{"domain": "a.test"}])
+    assert not path.exists()
+
+
+def test_commit_failure_never_returns_receipt(monkeypatch):
+    db = MagicMock()
+    db.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchall.return_value = [
+        ("a.test", None)
+    ]
+    db.__exit__.side_effect = RuntimeError("commit failed")
+    monkeypatch.setattr("psycopg2.connect", lambda **_: db)
+    pg = PostgresOutput("db", 5432, "writer", "fake", "thor")
+    assert pg.output_with_receipt([{"domain": "a.test", "f_results": {}}]) == (
+        [],
+        False,
+    )
 
 
 def test_dr_failure_does_not_break_other_sources_or_leak_details(monkeypatch, caplog):
