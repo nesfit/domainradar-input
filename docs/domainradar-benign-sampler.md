@@ -26,7 +26,7 @@ libpq passfile. The environment value contains the password-free DSN; do not
 put DSNs or credentials in Kafka dynamic config:
 
 ```text
-THOR_DOMAINRADAR_DSN="host=var.liberouter.org port=13110 dbname=domainradar user=thor_benign_sampler sslmode=disable connect_timeout=3 passfile=/run/secrets/domainradar-sampler-pgpass"
+THOR_DOMAINRADAR_DSN="host=pg-relay.example.org port=13110 dbname=domainradar user=thor_benign_sampler sslmode=disable connect_timeout=3 passfile=/run/secrets/domainradar-sampler-pgpass"
 ```
 
 TLS is verified by default; `disable` is explicit for the approved relay.
