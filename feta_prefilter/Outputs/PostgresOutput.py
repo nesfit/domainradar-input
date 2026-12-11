@@ -65,7 +65,7 @@ _ORIGIN_INSERT = """
 
 class PostgresOutput(BaseOutput):
     def __init__(
-            self, host: str, port: int, username: str, password: str, database: str
+        self, host: str, port: int, username: str, password: str, database: str
     ):
         self.db_connection_info = {
             "database": database,
@@ -77,9 +77,13 @@ class PostgresOutput(BaseOutput):
         self._origin_error_next_log = 0.0
 
     def output(self, domains: list[dict]) -> list[str]:
-        ret = []
+        rows, _ = self.output_with_receipt(domains)
+        return rows
+
+    def output_with_receipt(self, domains: list[dict]) -> tuple[list[str], bool]:
+        """Return rows *after* commit and whether all requested origins committed."""
         if not domains:
-            return ret
+            return [], True
         command, param_list = None, None
         try:
             command, param_list = self.build_query(domains)
@@ -88,37 +92,36 @@ class PostgresOutput(BaseOutput):
                 with conn.cursor() as curr:
                     curr.execute(command, param_list)
                     rows = curr.fetchall()
-                    ret = [row[0] for row in rows]
-                    # A domain reaches the pipeline only while its *stored* filter_output
-                    # is NULL (Connect reads exactly that), so the stored value decides
-                    # whether its origins are sent downstream, not this batch's result.
+                    # Connect only reads the rows whose stored filter result is NULL.
                     sent = {row[0]: row[1] is None for row in rows}
-                    self.write_origins(curr, domains, sent)
+                    origins_ok = self.write_origins(curr, domains, sent)
                     logger.debug("Executed %s", command)
         except Exception:
             logger.exception("Exception raised while sending data to postgres")
             logger.error("Postgres command: %s", command)
             logger.error("Postgres command params: %s values", len(param_list or []))
-        return ret
+            return [], False
+        return [row[0] for row in rows], origins_ok
 
     def write_origins(
         self, curr, domains: list[dict], sent_to_pipeline: dict[str, bool]
-    ) -> None:
-        """Write the provenance registry in the same transaction as domains_input.
+    ) -> bool:
+        """Write provenance in the input transaction, isolating errors via savepoints.
 
-        A failure here (the table not deployed yet, one bad row) must never stop the
-        domains themselves: every statement runs in a savepoint that is rolled back on
-        error, so the batch still commits without provenance instead of being lost.
+        Legacy sources can still ingest domains if writing provenance fails. A source
+        with a durable checkpoint can use the separate receipt to retry that page.
         """
-        chunks = self.build_origin_queries(domains, sent_to_pipeline)
-        for command, param_list in chunks:
+        succeeded = True
+        for command, param_list in self.build_origin_queries(domains, sent_to_pipeline):
             curr.execute("SAVEPOINT domain_origin")
             try:
                 curr.execute(command, param_list)
                 curr.execute("RELEASE SAVEPOINT domain_origin")
             except Exception:
                 curr.execute("ROLLBACK TO SAVEPOINT domain_origin")
+                succeeded = False
                 self._log_origin_error()
+        return succeeded
 
     def _log_origin_error(self) -> None:
         now = time.monotonic()
@@ -185,9 +188,9 @@ class PostgresOutput(BaseOutput):
         commands = []
         params_per_row = 10
         for start in range(0, len(value_rows), ORIGIN_BATCH_ROWS):
-            batch = value_rows[start:start + ORIGIN_BATCH_ROWS]
+            batch = value_rows[start : start + ORIGIN_BATCH_ROWS]
             params = param_list[
-                start * params_per_row:(start + ORIGIN_BATCH_ROWS) * params_per_row
+                start * params_per_row : (start + ORIGIN_BATCH_ROWS) * params_per_row
             ]
             commands.append(
                 (

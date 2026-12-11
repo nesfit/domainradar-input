@@ -10,7 +10,9 @@ from kafka import KafkaConsumer, KafkaProducer
 from feta_prefilter.Filters import filter_classes
 from feta_prefilter.Filters.BaseFilter import FilterAction
 from feta_prefilter.Outputs import output_classes
+from feta_prefilter.Outputs.PostgresOutput import PostgresOutput
 from feta_prefilter.Sources import source_classes
+from feta_prefilter.Sources.DomainRadarBenignSource import DomainRadarBenignSource
 from feta_prefilter.domain import canonical_domain
 from feta_prefilter.origins import (
     DECLARED_CLASSES,
@@ -62,12 +64,46 @@ def main():
         domains = collect_origins(sources)
         filtered_domains = filter_domains(domains, filters)
 
-        for o in outputs:
-            o.output(filtered_domains)
+        deliver_and_checkpoint(sources, outputs, filtered_domains)
 
         if not sources or pending:
             # nothing to collect or waiting for an init retry, don't spin
             time.sleep(IDLE_SLEEP)
+
+
+def deliver_and_checkpoint(sources, outputs, filtered_domains):
+    pending = [
+        source for source in sources
+        if isinstance(source, DomainRadarBenignSource) and source.pending_page is not None
+    ]
+    if not pending:
+        for output in outputs:
+            output.output(filtered_domains)
+        return
+
+    # Only the committed THOR input/postgres transaction can acknowledge this.
+    # An output that prints the batch must not advance the sampler watermark.
+    receipts = []
+    try:
+        submitted = {entry["domain"] for entry in filtered_domains}
+        for output in outputs:
+            if isinstance(output, PostgresOutput):
+                rows, origins_ok = output.output_with_receipt(filtered_domains)
+                receipts.append((set(rows), origins_ok))
+            else:
+                output.output(filtered_domains)
+        for source in pending:
+            required = {
+                name for name, _ in source.pending_page.candidates if name in submitted
+            }
+            source.acknowledge(bool(receipts) and (
+                not required or all(ok and required <= rows for rows, ok in receipts)
+            ))
+    finally:
+        # A failed output or unexpected exception must leave the page replayable.
+        for source in pending:
+            if source.pending_page is not None:
+                source.acknowledge(False)
 
 
 def collect_origins(sources) -> dict[str, dict[tuple[str, str], dict]]:

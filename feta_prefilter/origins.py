@@ -14,7 +14,7 @@ import re
 
 # Where the record came from. ``unknown`` covers sources that were not given an origin
 # block yet; it is a real value, not an empty one, so a query can find them.
-SOURCE_TYPES = ("misp", "file", "elk", "manual", "unknown")
+SOURCE_TYPES = ("misp", "file", "elk", "manual", "domainradar", "unknown")
 
 # Declared class of everything a feed/source yields. It is a property of the source,
 # not of the domain, and it is what the label layer needs to tell a domain that came
